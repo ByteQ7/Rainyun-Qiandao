@@ -306,38 +306,196 @@ def dismiss_modal_confirm(driver, timeout):
         except Exception:
             return False
 
-def wait_captcha_or_modal(driver, timeout):
+def find_visible_cap_dialogs(driver):
+    """返回当前可见的 Cap 人机验证弹窗"""
     modules = import_selenium_modules()
-    WebDriverWait = modules['WebDriverWait']
-    EC = modules['EC']
     By = modules['By']
-    TimeoutException = modules['TimeoutException']
 
-    def find_visible_tcaptcha_iframe():
+    try:
+        dialogs = driver.find_elements(By.CSS_SELECTOR, ".cap-captcha-dialog")
+    except Exception:
+        return []
+
+    visible = []
+    for dialog in dialogs:
         try:
-            iframes = driver.find_elements(By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")
+            if dialog.is_displayed():
+                visible.append(dialog)
         except Exception:
-            return None
-        for fr in iframes:
+            continue
+    return visible
+
+
+def try_solve_cap_captcha(driver):
+    """尝试触发新版人机验证（Cap），返回是否已触发"""
+    modules = import_selenium_modules()
+    By = modules['By']
+
+    triggered = False
+    for dialog in find_visible_cap_dialogs(driver):
+        try:
+            widgets = dialog.find_elements(By.CSS_SELECTOR, "cap-widget")
+        except Exception:
+            continue
+        for widget in widgets:
             try:
-                if fr.is_displayed() and fr.size.get("width", 0) > 0 and fr.size.get("height", 0) > 0:
-                    return fr
+                result = driver.execute_script("""
+                    const w = arguments[0];
+                    if (!w) return false;
+                    const root = w.shadowRoot;
+                    const trigger = root && root.querySelector('.captcha-trigger');
+                    if (trigger && !trigger.hasAttribute('disabled')) {
+                        trigger.click();
+                        return true;
+                    }
+                    if (typeof w.solve === 'function') {
+                        try { w.solve(); return true; } catch (e) { return false; }
+                    }
+                    return false;
+                """, widget)
+                triggered = triggered or bool(result)
             except Exception:
                 continue
-        return None
+    return triggered
 
-    end_time = time.time() + min(timeout, 8)
+
+def solve_cap_captcha(driver, timeout=60, logger_adapter=None):
+    """等待并尝试自动完成 Cap 人机验证"""
+    log = logger_adapter or logger
+
+    end_time = time.time() + min(max(timeout, 30), 120)
     while time.time() < end_time:
-        if dismiss_modal_confirm(driver, timeout):
-            return "modal"
+        if not find_visible_cap_dialogs(driver):
+            return True
+        try_solve_cap_captcha(driver)
+        time.sleep(0.5)
+
+    log.warning("人机验证自动完成超时")
+    return False
+
+
+def wait_login_captcha(driver, timeout):
+    """登录后等待验证码出现，返回 'cap'、'tencent' 或 'none'"""
+    modules = import_selenium_modules()
+    By = modules['By']
+
+    end_time = time.time() + min(timeout, 15)
+    while time.time() < end_time:
+        if "/auth/login" not in driver.current_url:
+            return "none"
         try:
-            iframe = find_visible_tcaptcha_iframe()
-            if iframe:
-                return "captcha"
+            for fr in driver.find_elements(By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']"):
+                if fr.is_displayed():
+                    return "tencent"
         except Exception:
             pass
+        if find_visible_cap_dialogs(driver):
+            return "cap"
         time.sleep(0.3)
     return "none"
+
+
+def get_account_points(driver):
+    """从页面缓存中读取账户积分"""
+    try:
+        points = driver.execute_script("""
+            try {
+                const raw = localStorage.getItem('user-data');
+                if (!raw) return null;
+                const data = JSON.parse(raw);
+                if (!data) return null;
+                const value = data.Points !== undefined && data.Points !== null
+                    ? data.Points : data.points;
+                const num = Number(value);
+                return Number.isFinite(num) ? num : null;
+            } catch (e) { return null; }
+        """)
+        return int(points) if points is not None else 0
+    except Exception:
+        return 0
+
+
+def handle_daily_checkin(driver, logger_adapter, timeout):
+    """执行新版每日签到（签到卡片 -> 奖励弹窗 -> 人机验证），返回 (是否成功, 结果描述)"""
+    modules = import_selenium_modules()
+    By = modules['By']
+    EC = modules['EC']
+    WebDriverWait = modules['WebDriverWait']
+    TimeoutException = modules['TimeoutException']
+
+    try:
+        card = WebDriverWait(driver, 20).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "button.daily-check-in-task")))
+    except TimeoutException:
+        return False, "未找到每日签到入口"
+
+    card_text = (card.text or "").strip()
+    logger_adapter.info(f"每日签到入口: [{card_text}]")
+    if "已完成" in card_text:
+        return True, "今日已签到"
+
+    try:
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", card)
+        time.sleep(0.3)
+        card.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", card)
+
+    try:
+        WebDriverWait(driver, 15).until(
+            EC.visibility_of_element_located((By.CSS_SELECTOR, ".daily-check-in-modal .daily-check-in")))
+    except TimeoutException:
+        return False, "签到弹窗未出现"
+
+    status_text = ""
+    try:
+        status_text = driver.find_element(By.CSS_SELECTOR, ".daily-check-in__status").text.strip()
+    except Exception:
+        pass
+    logger_adapter.info(f"签到弹窗状态: [{status_text}]")
+    if "明天再来" in status_text:
+        return True, "今日已签到"
+
+    rewards = driver.find_elements(By.CSS_SELECTOR, "button.daily-check-in__reward")
+    if not rewards:
+        return False, "未找到签到奖励选项"
+
+    target = next((item for item in rewards if "积分" in (item.text or "")), rewards[0])
+    if (target.get_attribute("disabled") or "").strip():
+        return False, f"签到奖励不可选（{status_text or '状态未知'}）"
+
+    reward_text = (target.text or "").strip().replace("\n", " ")
+    logger_adapter.info(f"选择签到奖励: [{reward_text[:20]}]")
+    try:
+        target.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", target)
+
+    deadline = time.time() + min(max(timeout, 45), 120)
+    cap_logged = False
+    while time.time() < deadline:
+        try:
+            status_els = driver.find_elements(By.CSS_SELECTOR, ".daily-check-in__status")
+            current = status_els[0].text.strip() if status_els else ""
+        except Exception:
+            current = ""
+
+        if "已领取" in current or "明天再来" in current:
+            return True, "签到成功"
+
+        try:
+            card_now = driver.find_element(By.CSS_SELECTOR, "button.daily-check-in-task").text or ""
+            if "已完成" in card_now:
+                return True, "签到成功"
+        except Exception:
+            pass
+
+        if try_solve_cap_captcha(driver) and not cap_logged:
+            logger_adapter.info("检测到人机验证，正在自动完成...")
+            cap_logged = True
+        time.sleep(0.5)
+
+    return False, f"等待签到结果超时（{status_text or '状态未知'}）"
 
 def save_cookies(driver, account_id):
     if not account_id:
@@ -559,8 +717,8 @@ def run_checkin(account_user=None, account_pwd=None):
             try:
                 username = wait.until(EC.visibility_of_element_located((By.NAME, 'login-field')))
                 password = wait.until(EC.visibility_of_element_located((By.NAME, 'login-password')))
-                login_button = wait.until(EC.visibility_of_element_located((By.XPATH,
-                    '//*[@id="app"]/div[1]/div[1]/div/div[2]/fade/div/div/span/form/button')))
+                login_button = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR,
+                    "form.auth-login-form button[type='submit']")))
                 username.send_keys(current_user)
                 password.send_keys(current_pwd)
                 login_button.click()
@@ -572,12 +730,22 @@ def run_checkin(account_user=None, account_pwd=None):
                     'retries': retry_stats['count']
                 }
             
-            try:
-                login_captcha = wait.until(EC.visibility_of_element_located((By.ID, 'tcaptcha_iframe_dy')))
+            captcha_state = wait_login_captcha(driver, timeout)
+            if captcha_state == "tencent":
                 logger_adapter.warning("触发验证码！")
-                driver.switch_to.frame("tcaptcha_iframe_dy")
-                process_captcha(driver, wait)
-            except TimeoutException:
+                try:
+                    captcha_iframe = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")))
+                    driver.switch_to.frame(captcha_iframe)
+                    process_captcha(driver, wait)
+                finally:
+                    driver.switch_to.default_content()
+            elif captcha_state == "cap":
+                logger_adapter.warning("触发人机验证，正在尝试自动完成...")
+                if solve_cap_captcha(driver, timeout, logger_adapter):
+                    logger_adapter.info("人机验证已通过")
+                else:
+                    logger_adapter.error("人机验证未完成")
+            else:
                 logger_adapter.info("未触发验证码")
             
             time.sleep(5)
@@ -602,42 +770,30 @@ def run_checkin(account_user=None, account_pwd=None):
         if "/account/reward/earn" not in driver.current_url:
             safe_get(driver, "https://app.rainyun.com/account/reward/earn")
 
-        driver.implicitly_wait(5)
+        driver.implicitly_wait(0)
         time.sleep(1)
         dismiss_modal_confirm(driver, timeout)
         dismiss_modal_confirm(driver, timeout)
-        
-        earn = driver.find_element(By.XPATH,
-                                   '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]/div/div[1]/div/div[1]/div/span[2]/a')
-        btn_text = earn.text.strip()
-        logger_adapter.info(f"签到按钮文字: [{btn_text}]")
-        
-        if btn_text == "领取奖励":
-            logger_adapter.info("点击领取奖励")
-            earn.click()
-            state = wait_captcha_or_modal(driver, timeout)
-            if state == "captcha":
-                logger_adapter.info("处理验证码")
-                try:
-                    captcha_iframe = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")))
-                    driver.switch_to.frame(captcha_iframe)
-                    process_captcha(driver, wait)
-                finally:
-                    driver.switch_to.default_content()
-                driver.implicitly_wait(5)
-            else:
-                logger_adapter.info("未触发验证码")
-        else:
-            logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
 
-        points_raw = driver.find_element(By.XPATH,
-                                         '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute("textContent")
-        current_points = int(''.join(re.findall(r'\d+', points_raw)))
+        checked, msg = handle_daily_checkin(driver, logger_adapter, timeout)
+        time.sleep(1)
+        current_points = get_account_points(driver)
         logger_adapter.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
-        logger_adapter.info("签到任务执行成功！")
+
+        if not checked:
+            logger_adapter.error(f"签到失败: {msg}")
+            return {
+                'status': False,
+                'msg': msg,
+                'points': current_points,
+                'username': masked_user,
+                'retries': retry_stats['count']
+            }
+
+        logger_adapter.info(f"签到任务执行成功（{msg}）！")
         return {
             'status': True,
-            'msg': '签到成功',
+            'msg': msg,
             'points': current_points,
             'username': masked_user,
             'retries': retry_stats['count']
@@ -837,7 +993,15 @@ def run_all_accounts():
     logger.info("任务完成，执行最终清理...")
     cleanup_zombie_processes()
     
-    return success_count > 0
+    all_succeeded = bool(accounts) and failed_count == 0
+    if not accounts:
+        logger.error("❌ 未解析到任何账号")
+    elif all_succeeded:
+        logger.info(f"✅ 全部 {len(accounts)} 个账号签到成功")
+    else:
+        logger.error(f"❌ 存在签到失败的账号: {failed_count}/{len(accounts)} 个未成功")
+    
+    return all_succeeded
 
 
 if __name__ == "__main__":
@@ -852,7 +1016,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
     logger = logging.getLogger(__name__)
 
-    ver = "2.6 (ICR + Cookie)"
+    ver = "2.7 (新版积分中心 + Cap 人机验证)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")
@@ -860,4 +1024,8 @@ if __name__ == "__main__":
     setup_sigchld_handler()
     cleanup_zombie_processes()
     
-    run_all_accounts()
+    if run_all_accounts():
+        sys.exit(0)
+    
+    logger.error("签到未全部成功，以失败状态退出")
+    sys.exit(1)
