@@ -218,7 +218,7 @@ def generate_fingerprint_script(account_id: str):
                 return {{ length: {plugins_length}, item: () => null, namedItem: () => null, refresh: () => {{}}, [Symbol.iterator]: function* () {{}} }};
             }}
         }});
-        Object.defineProperty(navigator, 'webdriver', {{ get: () => undefined }});
+        Object.defineProperty(navigator, 'webdriver', {{ get: () => false }});
         window.chrome = {{ runtime: {{}}, loadTimes: function() {{}}, csi: function() {{}}, app: {{}} }};
     }})();
     """
@@ -247,6 +247,9 @@ def init_selenium(account_id: str, proxy: str = None):
     if debug:
         ops.add_experimental_option("detach", True)
     
+    # 关闭 Chrome 内置的自动化标记（navigator.webdriver 原生返回 false）
+    ops.add_argument("--disable-blink-features=AutomationControlled")
+
     ops.add_argument("--window-size=1920,1080")
     # 默认 normal 策略要等全部资源加载完，境外网络下慢资源挂起会让 driver.get 长时间阻塞
     ops.page_load_strategy = "eager"
@@ -306,6 +309,118 @@ def dismiss_modal_confirm(driver, timeout):
         except Exception:
             return False
 
+CAP_PROBE_JS = r"""
+if (!window.__rainyunCapProbe) {
+    window.__rainyunCapProbe = { events: [] };
+    const hook = function () {
+        const widget = document.querySelector('cap-widget');
+        if (!widget || widget.__rainyunHooked) return;
+        widget.__rainyunHooked = true;
+        widget.addEventListener('solve', function (e) {
+            const token = e && e.detail ? e.detail.token : null;
+            window.__rainyunCapProbe.events.push({ type: 'solve', token: token ? String(token).slice(0, 24) : null });
+        });
+        widget.addEventListener('error', function (e) {
+            const detail = (e && e.detail) || {};
+            window.__rainyunCapProbe.events.push({ type: 'error', code: detail.code || null, message: detail.message || null });
+        });
+    };
+    hook();
+    try { new MutationObserver(hook).observe(document.body, { childList: true, subtree: true }); } catch (err) {}
+}
+return true;
+"""
+
+CAP_STATE_JS = r"""
+const result = { dialog: false, widget: false, state: null, label: null, token: null, events: [] };
+document.querySelectorAll('.cap-captcha-dialog').forEach(function (dialog) {
+    const rect = dialog.getBoundingClientRect();
+    const style = window.getComputedStyle(dialog);
+    if (rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden') {
+        result.dialog = true;
+    }
+});
+const widget = document.querySelector('cap-widget');
+if (widget) {
+    result.widget = true;
+    result.token = widget.token || null;
+    const root = widget.shadowRoot;
+    if (root) {
+        const captcha = root.querySelector('.captcha');
+        result.state = captcha ? captcha.getAttribute('data-state') : null;
+        const active = root.querySelector('.label.active');
+        result.label = active ? (active.textContent || '').trim() : null;
+    }
+}
+const probe = window.__rainyunCapProbe;
+if (probe && probe.events) result.events = probe.events.slice(-6);
+return result;
+"""
+
+CAP_CLICK_JS = r"""
+const widget = document.querySelector('cap-widget');
+if (!widget) return 'no-widget';
+const root = widget.shadowRoot;
+if (root) {
+    const trigger = root.querySelector('.captcha-trigger');
+    if (trigger) {
+        if (trigger.hasAttribute('disabled')) return 'disabled';
+        try {
+            trigger.click();
+        } catch (e) {
+            trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true, cancelable: true }));
+        }
+        return 'clicked';
+    }
+}
+if (typeof widget.solve === 'function') {
+    try { widget.solve(); return 'solve-called'; } catch (e) { return 'solve-error'; }
+}
+return 'no-trigger';
+"""
+
+TOAST_JS = r"""
+const out = [];
+document.querySelectorAll('.b-toast, .toast').forEach(function (node) {
+    const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!text) return;
+    const rect = node.getBoundingClientRect();
+    const style = window.getComputedStyle(node);
+    if (rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden') {
+        out.push(text);
+    }
+});
+return out.slice(-4);
+"""
+
+CHECKIN_STATE_JS = r"""
+const statusEl = document.querySelector('.daily-check-in__status');
+const cardEl = document.querySelector('button.daily-check-in-task');
+const modalEl = document.querySelector('.daily-check-in-modal .daily-check-in');
+return {
+    status: statusEl ? (statusEl.textContent || '').trim() : '',
+    card: cardEl ? (cardEl.textContent || '').replace(/\s+/g, ' ').trim() : '',
+    modal: !!modalEl
+};
+"""
+
+CAP_ERROR_HINTS = {
+    'instr_timeout': '浏览器环境校验超时（通常是反检测脚本篡改了 iframe/contentWindow 导致）',
+    'instr_blocked': '浏览器环境被判定为自动化程序',
+    'instr_natives_tampered': '浏览器原生函数被篡改（反检测脚本导致）',
+    'instr_csp_blocked': '页面安全策略拦截了验证组件',
+    'instr_script_failed': '验证脚本执行失败',
+    'network_error': '验证服务网络异常',
+    'solve_failed': '验证挑战计算失败',
+    'invalid_solution': '验证结果无效',
+    'redeem_failed': '验证结果提交失败',
+    'challenge_parse_error': '验证挑战解析失败',
+    'aborted': '验证被中断',
+}
+
+TOAST_FAILURE_KEYWORDS = ('失败', '错误', '重试', '异常', '频繁', '超过', '无法', '超时')
+
+
 def find_visible_cap_dialogs(driver):
     """返回当前可见的 Cap 人机验证弹窗"""
     modules = import_selenium_modules()
@@ -326,52 +441,128 @@ def find_visible_cap_dialogs(driver):
     return visible
 
 
-def try_solve_cap_captcha(driver):
-    """尝试触发新版人机验证（Cap），返回是否已触发"""
-    modules = import_selenium_modules()
-    By = modules['By']
+def install_cap_probe(driver, reset=False):
+    """在页面里挂上 Cap 组件的 solve/error 监听（可重复调用）"""
+    try:
+        if reset:
+            driver.execute_script("if (window.__rainyunCapProbe) { window.__rainyunCapProbe.events = []; }")
+        driver.execute_script(CAP_PROBE_JS)
+        return True
+    except Exception:
+        return False
 
-    triggered = False
-    for dialog in find_visible_cap_dialogs(driver):
-        try:
-            widgets = dialog.find_elements(By.CSS_SELECTOR, "cap-widget")
-        except Exception:
-            continue
-        for widget in widgets:
-            try:
-                result = driver.execute_script("""
-                    const w = arguments[0];
-                    if (!w) return false;
-                    const root = w.shadowRoot;
-                    const trigger = root && root.querySelector('.captcha-trigger');
-                    if (trigger && !trigger.hasAttribute('disabled')) {
-                        trigger.click();
-                        return true;
-                    }
-                    if (typeof w.solve === 'function') {
-                        try { w.solve(); return true; } catch (e) { return false; }
-                    }
-                    return false;
-                """, widget)
-                triggered = triggered or bool(result)
-            except Exception:
-                continue
-    return triggered
+
+def read_cap_state(driver):
+    try:
+        state = driver.execute_script(CAP_STATE_JS)
+    except Exception:
+        return None
+    if not isinstance(state, dict):
+        return None
+    return state
+
+
+def read_toasts(driver):
+    try:
+        toasts = driver.execute_script(TOAST_JS)
+    except Exception:
+        return []
+    return [str(item) for item in (toasts or []) if item]
+
+
+def describe_cap_error(code, message=None):
+    code = code or ''
+    hint = CAP_ERROR_HINTS.get(code)
+    if not hint and message:
+        hint = str(message)[:80]
+    if not hint:
+        hint = '未知错误'
+    return f"人机验证失败：{hint}（{code or 'unknown'}）"
 
 
 def solve_cap_captcha(driver, timeout=60, logger_adapter=None):
-    """等待并尝试自动完成 Cap 人机验证"""
+    """点击并等待 Cap 人机验证完成，返回 (是否通过, 结果描述)"""
     log = logger_adapter or logger
+    started = time.time()
+    install_cap_probe(driver, reset=True)
 
-    end_time = time.time() + min(max(timeout, 30), 120)
-    while time.time() < end_time:
-        if not find_visible_cap_dialogs(driver):
-            return True
-        try_solve_cap_captcha(driver)
-        time.sleep(0.5)
+    deadline = started + min(max(int(timeout or 0), 30), 120)
+    clicked_at = None
+    click_logged = False
+    no_widget_logged = False
 
-    log.warning("人机验证自动完成超时")
-    return False
+    while time.time() < deadline:
+        state = read_cap_state(driver)
+
+        if state:
+            for event in reversed(state.get('events') or []):
+                if event.get('type') == 'solve':
+                    return True, "人机验证已通过"
+                if event.get('type') == 'error':
+                    return False, describe_cap_error(event.get('code'), event.get('message'))
+
+            if state.get('token'):
+                return True, "人机验证已通过"
+
+            if state.get('state') == 'error':
+                return False, describe_cap_error(None, state.get('label'))
+
+            if state.get('widget'):
+                current_state = state.get('state') or ''
+                if current_state in ('', 'idle') and (clicked_at is None or time.time() - clicked_at > 8):
+                    result = None
+                    try:
+                        result = driver.execute_script(CAP_CLICK_JS)
+                    except Exception:
+                        result = None
+                    if result in ('clicked', 'solve-called'):
+                        clicked_at = time.time()
+                        if not click_logged:
+                            log.info("已触发人机验证，等待验证结果...")
+                            click_logged = True
+            elif not no_widget_logged and time.time() - started > 5:
+                log.info("等待人机验证组件加载...")
+                no_widget_logged = True
+
+        time.sleep(0.4)
+
+    state = read_cap_state(driver) or {}
+    label = state.get('label') or ''
+    return False, f"人机验证超时（{label or '组件无响应'}）"
+
+
+def checkin_state(driver):
+    try:
+        state = driver.execute_script(CHECKIN_STATE_JS)
+    except Exception:
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def checkin_succeeded(state):
+    if not state:
+        return False
+    status = state.get('status') or ''
+    card = state.get('card') or ''
+    return ('已领取' in status) or ('明天再来' in status) or ('已完成' in card)
+
+
+def pick_failure_toast(toasts, baseline):
+    for text in reversed(toasts):
+        if text in baseline:
+            continue
+        if any(keyword in text for keyword in TOAST_FAILURE_KEYWORDS):
+            return text
+    return None
+
+
+def pick_success_toast(toasts, baseline):
+    for text in reversed(toasts):
+        if text in baseline:
+            continue
+        if '签到成功' in text or '已签到' in text or '已领取' in text:
+            return text
+    return None
 
 
 def wait_login_captcha(driver, timeout):
@@ -466,34 +657,44 @@ def handle_daily_checkin(driver, logger_adapter, timeout):
 
     reward_text = (target.text or "").strip().replace("\n", " ")
     logger_adapter.info(f"选择签到奖励: [{reward_text[:20]}]")
+
+    # 先挂上 Cap 事件监听，再点击奖励，避免错过 solve/error 事件
+    install_cap_probe(driver, reset=True)
+    baseline_toasts = set(read_toasts(driver))
     try:
         target.click()
     except Exception:
         driver.execute_script("arguments[0].click();", target)
 
-    deadline = time.time() + min(max(timeout, 45), 120)
-    cap_logged = False
-    while time.time() < deadline:
-        try:
-            status_els = driver.find_elements(By.CSS_SELECTOR, ".daily-check-in__status")
-            current = status_els[0].text.strip() if status_els else ""
-        except Exception:
-            current = ""
+    deadline = time.time() + min(max(int(timeout or 0), 90), 180)
+    cap_solved = False
 
-        if "已领取" in current or "明天再来" in current:
+    while time.time() < deadline:
+        state = checkin_state(driver)
+        if checkin_succeeded(state):
             return True, "签到成功"
 
-        try:
-            card_now = driver.find_element(By.CSS_SELECTOR, "button.daily-check-in-task").text or ""
-            if "已完成" in card_now:
-                return True, "签到成功"
-        except Exception:
-            pass
-
-        if try_solve_cap_captcha(driver) and not cap_logged:
+        cap_state = read_cap_state(driver)
+        if cap_state and cap_state.get('dialog') and not cap_solved:
             logger_adapter.info("检测到人机验证，正在自动完成...")
-            cap_logged = True
-        time.sleep(0.5)
+            remaining = max(30, int(deadline - time.time()))
+            passed, reason = solve_cap_captcha(driver, timeout=min(60, remaining), logger_adapter=logger_adapter)
+            if not passed:
+                logger_adapter.error(reason)
+                return False, reason
+            cap_solved = True
+            logger_adapter.info("人机验证已通过，等待签到结果...")
+            continue
+
+        new_toasts = read_toasts(driver)
+        if pick_success_toast(new_toasts, baseline_toasts):
+            return True, "签到成功"
+
+        failure = pick_failure_toast(new_toasts, baseline_toasts)
+        if failure:
+            return False, f"签到失败：{failure[:60]}"
+
+        time.sleep(0.4)
 
     return False, f"等待签到结果超时（{status_text or '状态未知'}）"
 
@@ -696,10 +897,9 @@ def run_checkin(account_user=None, account_pwd=None):
         logger_adapter.info("初始化 Selenium（账号专属配置）")
         driver = init_selenium(current_user)
         
-        with open("stealth.min.js", mode="r") as f:
-            js = f.read()
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": js})
-        
+        # 注意：不要注入 stealth.min.js。它会把 iframe.contentWindow 换成 Proxy 并设为不可配置，
+        # 而雨云新版 Cap 人机验证靠 iframe.contentWindow 校验验证结果消息的来源，
+        # 一旦被替换，消息全部被丢弃，表现为 instr_timeout / “等待签到结果超时”。
         fingerprint_js = generate_fingerprint_script(current_user)
         driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": fingerprint_js})
         logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
@@ -741,10 +941,11 @@ def run_checkin(account_user=None, account_pwd=None):
                     driver.switch_to.default_content()
             elif captcha_state == "cap":
                 logger_adapter.warning("触发人机验证，正在尝试自动完成...")
-                if solve_cap_captcha(driver, timeout, logger_adapter):
+                passed, reason = solve_cap_captcha(driver, timeout, logger_adapter)
+                if passed:
                     logger_adapter.info("人机验证已通过")
                 else:
-                    logger_adapter.error("人机验证未完成")
+                    logger_adapter.error(reason)
             else:
                 logger_adapter.info("未触发验证码")
             
@@ -1016,7 +1217,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
     logger = logging.getLogger(__name__)
 
-    ver = "2.7 (新版积分中心 + Cap 人机验证)"
+    ver = "2.8 (新版积分中心 + Cap 人机验证修复)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")

@@ -286,7 +286,16 @@ pip install -r requirements.txt
 - 检查 GitHub Actions 日志中的错误信息
 - 项目已优化 Chrome 选项配置，支持 headless 模式
 
-### 6. 多账户并发时出现端口冲突
+### 6. 签到提示“等待签到结果超时”或人机验证失败
+
+新版积分中心使用 Cap 人机验证，验证脚本会检测浏览器环境：
+
+- 不要注入 `stealth.min.js` 等反检测脚本：它们会劫持 `iframe.contentWindow`，
+  使验证 iframe 的回传消息被丢弃，表现为 `instr_timeout`
+- 日志会直接给出原因，例如“浏览器环境被判定为自动化程序（instr_blocked）”
+- 若持续失败，可尝试升级 Chrome 到较新版本
+
+### 7. 多账户并发时出现端口冲突
 
 项目已实现线程锁机制，确保 Chrome 实例按顺序初始化，避免端口冲突。
 
@@ -299,6 +308,16 @@ pip install -r requirements.txt
 - Cookie 缓存
 
 ## 版本历史
+
+### v2.8 (2026-12-06)
+
+- 🐛 修复新版 Cap 人机验证无法通过（`instr_timeout` / “等待签到结果超时”）
+- 🐛 移除 `stealth.min.js` 注入：它会把 `iframe.contentWindow` 替换成不可配置的 Proxy，
+  导致 Cap 验证弹窗的 iframe 消息全部被丢弃，验证永远无法完成
+- ✨ 人机验证改为事件监听 + 状态轮询，失败时直接给出具体原因（不再盲等 45 秒）
+- ✨ 签到结果新增 Toast 识别（成功/失败提示），失败信息更准确
+- ✨ 新增 `--disable-blink-features=AutomationControlled`，`navigator.webdriver` 原生为 false
+- 🐛 修复 `navigator.webdriver` 被伪装成 `undefined`（真实浏览器为 `false`）
 
 ### v2.5 (2026-02-23)
 
