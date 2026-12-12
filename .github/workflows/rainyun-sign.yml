@@ -39,7 +39,7 @@ jobs:
       - name: 安装Chrome和ChromeDriver
         run: |
           sudo apt-get update
-          sudo apt-get install -y google-chrome-stable curl unzip jq
+          sudo apt-get install -y google-chrome-stable curl unzip jq xvfb
           
           CHROME_FULL_VERSION=$(google-chrome --version | grep -oP '\d+\.\d+\.\d+\.\d+')
           CHROME_MILESTONE=$(echo "$CHROME_FULL_VERSION" | cut -d'.' -f1)
@@ -138,11 +138,10 @@ jobs:
           # 7. Server 酱推送 - 可选配置
           PUSH_KEY: ${{ secrets.PUSH_KEY }}  # Server 酱密钥（兼容旧版/Turbo版）
           
-          # 设置无头模式环境变量
-          HEADLESS: "true"
-          # 启用调试日志
+          # Linux 下由脚本自动启动 Xvfb 虚拟显示，以有头 Chrome 运行
+          # （新版 Cap 人机验证会拦截无头浏览器的环境特征）
           DEBUG: "false"
-          # 确保使用系统路径中的ChromeDriver
+          # 使用 PATH 中与刚安装 Chrome 版本匹配的 ChromeDriver（/usr/local/bin）
           CHROMEDRIVER_PATH: "chromedriver"
           # 最大并发线程数（默认2）
           MAX_WORKERS: "2"

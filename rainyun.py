@@ -1,6 +1,9 @@
+import atexit
 import logging
 import os
 import random
+import shutil
+import socket
 import time
 import sys
 import threading
@@ -9,6 +12,8 @@ import hashlib
 import re
 import subprocess
 from datetime import datetime, timedelta
+
+IS_LINUX = sys.platform.startswith("linux")
 
 selenium_modules = None
 
@@ -109,120 +114,145 @@ def cleanup_zombie_processes():
     except Exception as e:
         logger.debug(f"僵尸进程清理失败: {e}")
 
-def get_random_user_agent(account_id: str) -> str:
-    import datetime
-    base_date = datetime.date(2022, 3, 29)
-    base_version = 100
-    days_diff = (datetime.date.today() - base_date).days
-    current_ver = base_version + (days_diff // 32)
-    
-    user_agents = [
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{current_ver}.0.0.0 Safari/537.36",
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{current_ver-1}.0.0.0 Safari/537.36",
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{current_ver-2}.0.0.0 Safari/537.36",
-    ]
-    
-    account_hash = hashlib.md5(account_id.encode()).hexdigest()
-    seed = int(account_hash[:8], 16)
-    rng = random.Random(seed)
-    return rng.choice(user_agents)
+_xvfb_lock = threading.Lock()
+_xvfb_process = None
 
-def generate_fingerprint_script(account_id: str):
-    account_hash = hashlib.md5(account_id.encode()).hexdigest()
-    seed = int(account_hash[:8], 16)
-    rng = random.Random(seed)
-    
-    webgl_vendors = [
-        ("Intel Inc.", "Intel Iris Xe Graphics"),
-        ("Intel Inc.", "Intel UHD Graphics 770"),
-        ("NVIDIA Corporation", "NVIDIA GeForce RTX 4070/PCIe/SSE2"),
-        ("NVIDIA Corporation", "NVIDIA GeForce RTX 3060/PCIe/SSE2"),
-        ("AMD", "AMD Radeon RX 7800 XT"),
-    ]
-    vendor, renderer = rng.choice(webgl_vendors)
-    
-    hardware_concurrency = rng.choice([4, 6, 8, 12, 16])
-    device_memory = rng.choice([8, 16, 32])
-    languages = [["zh-CN", "zh"], ["zh-CN", "en-US"]]
-    language = rng.choice(languages)
-    canvas_noise_seed = rng.randint(1, 1000000)
-    audio_noise = rng.uniform(0.00001, 0.0001)
-    plugins_length = rng.randint(0, 5)
-    
-    fingerprint_script = f"""
-    (function() {{
-        'use strict';
-        
-        const getParameterProxyHandler = {{
-            apply: function(target, thisArg, args) {{
-                const param = args[0];
-                if (param === 37445) return '{vendor}';
-                if (param === 37446) return '{renderer}';
-                return Reflect.apply(target, thisArg, args);
-            }}
-        }};
-        
-        try {{
-            const originalGetParameter = WebGLRenderingContext.prototype.getParameter;
-            WebGLRenderingContext.prototype.getParameter = new Proxy(originalGetParameter, getParameterProxyHandler);
-        }} catch(e) {{}}
-        
-        try {{
-            const originalGetParameter2 = WebGL2RenderingContext.prototype.getParameter;
-            WebGL2RenderingContext.prototype.getParameter = new Proxy(originalGetParameter2, getParameterProxyHandler);
-        }} catch(e) {{}}
-        
-        const noiseSeed = {canvas_noise_seed};
-        function seededRandom(seed) {{
-            const x = Math.sin(seed) * 10000;
-            return x - Math.floor(x);
-        }}
-        
-        const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
-        HTMLCanvasElement.prototype.toDataURL = function(type, quality) {{
-            const canvas = this;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {{
-                const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                const data = imageData.data;
-                for (let i = 0; i < data.length; i += 4) {{
-                    if (seededRandom(noiseSeed + i) < 0.01) {{
-                        data[i] = data[i] ^ 1;
-                        data[i+1] = data[i+1] ^ 1;
-                    }}
-                }}
-                ctx.putImageData(imageData, 0, 0);
-            }}
-            return originalToDataURL.apply(this, arguments);
-        }};
-        
-        const audioNoise = {audio_noise};
-        if (window.OfflineAudioContext) {{
-            const originalGetChannelData = AudioBuffer.prototype.getChannelData;
-            AudioBuffer.prototype.getChannelData = function(channel) {{
-                const result = originalGetChannelData.call(this, channel);
-                for (let i = 0; i < result.length; i += 100) {{
-                    const noise = Math.sin({canvas_noise_seed} + i) * audioNoise;
-                    result[i] = result[i] + noise;
-                }}
-                return result;
-            }};
-        }}
-        
-        Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: () => {hardware_concurrency} }});
-        Object.defineProperty(navigator, 'deviceMemory', {{ get: () => {device_memory} }});
-        Object.defineProperty(navigator, 'languages', {{ get: () => {language} }});
-        Object.defineProperty(navigator, 'language', {{ get: () => '{language[0]}' }});
-        Object.defineProperty(navigator, 'plugins', {{
-            get: () => {{
-                return {{ length: {plugins_length}, item: () => null, namedItem: () => null, refresh: () => {{}}, [Symbol.iterator]: function* () {{}} }};
-            }}
-        }});
-        Object.defineProperty(navigator, 'webdriver', {{ get: () => false }});
-        window.chrome = {{ runtime: {{}}, loadTimes: function() {{}}, csi: function() {{}}, app: {{}} }};
-    }})();
+
+def stop_virtual_display():
+    """退出时关闭脚本拉起的 Xvfb。"""
+    global _xvfb_process
+    proc = _xvfb_process
+    _xvfb_process = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def _display_is_usable():
+    """判断当前 DISPLAY 是否真的可连接（DISPLAY 变量存在不代表 X server 还活着）。"""
+    display = os.environ.get("DISPLAY") or ""
+    if not display:
+        return False
+    match = re.match(r"^(?:unix)?:(\d+)", display)
+    if not match:
+        # 远程/主机名形式的 DISPLAY，无法本地探测，交给 Chrome 处理
+        return True
+    sock_file = f"/tmp/.X11-unix/X{match.group(1)}"
+    if not os.path.exists(sock_file):
+        return False
+    try:
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(1.0)
+        probe.connect(sock_file)
+        probe.close()
+        return True
+    except Exception:
+        return False
+
+
+def ensure_virtual_display():
+    """Linux 下确保存在可用显示服务。
+
+    新版 Cap 人机验证会采集浏览器环境（screen 尺寸、(pointer: fine)、outerWidth 等），
+    无头浏览器会被判定为自动化环境（instr_blocked / automated_browser_detected），
+    因此 Linux 上优先用 Xvfb 虚拟显示跑有头 Chrome。
     """
-    return fingerprint_script
+    if not IS_LINUX:
+        return True
+    if os.environ.get("DISPLAY"):
+        if _display_is_usable():
+            logger.info(f"使用现有显示服务 DISPLAY={os.environ.get('DISPLAY')}")
+            return True
+        logger.warning(f"DISPLAY={os.environ.get('DISPLAY')} 不可用，改用 Xvfb")
+        os.environ.pop("DISPLAY", None)
+
+    xvfb = shutil.which("Xvfb")
+    if not xvfb:
+        return False
+
+    global _xvfb_process
+    with _xvfb_lock:
+        if _xvfb_process is not None and _xvfb_process.poll() is None:
+            return bool(os.environ.get("DISPLAY"))
+        for num in range(99, 120):
+            lock_file = f"/tmp/.X{num}-lock"
+            sock_file = f"/tmp/.X11-unix/X{num}"
+            if os.path.exists(lock_file) or os.path.exists(sock_file):
+                continue
+            try:
+                proc = subprocess.Popen(
+                    [xvfb, f":{num}", "-screen", "0", "1920x1080x24", "-nolisten", "tcp"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception as e:
+                logger.warning(f"启动 Xvfb 失败: {e}")
+                return False
+            for _ in range(100):
+                if os.path.exists(sock_file) or proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if proc.poll() is None and os.path.exists(sock_file):
+                _xvfb_process = proc
+                os.environ["DISPLAY"] = f":{num}"
+                atexit.register(stop_virtual_display)
+                logger.info(f"已启动 Xvfb 虚拟显示 :{num}（1920x1080x24）")
+                return True
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        return False
+
+
+# 新版 Cap 人机验证会扫描 window/document/navigator 上的自动化痕迹，
+# ChromeDriver 注入的 cdc_* 变量会被直接判定为自动化环境（instr_blocked）。
+CHROME_AUTOMATION_ARTIFACTS_JS = r"""
+(function () {
+    try {
+        var suspicious = /^(cdc_|\$cdc_|wdc_|\$wdc_|__webdriver_|__driver_|__selenium_|__fxdriver_|_Selenium_|domAutomation)/;
+        var clean = function (target) {
+            try {
+                Object.getOwnPropertyNames(target).forEach(function (name) {
+                    if (suspicious.test(name)) {
+                        try { delete target[name]; } catch (err) {}
+                    }
+                });
+            } catch (err) {}
+        };
+        clean(window);
+        clean(document);
+        clean(navigator);
+        try { clean(document.documentElement); } catch (err) {}
+    } catch (err) {}
+})();
+"""
+
+def get_chromedriver_path():
+    """按 CHROMEDRIVER_PATH 环境变量或常见系统路径查找 ChromeDriver。
+
+    优先级：CHROMEDRIVER_PATH（文件路径或命令名） > /usr/bin/chromedriver。
+    返回 None 时交给 Selenium Manager 自动管理。
+    """
+    candidate = (os.getenv("CHROMEDRIVER_PATH") or "").strip()
+    if candidate:
+        if os.path.exists(candidate):
+            return candidate
+        found = shutil.which(candidate)
+        if found:
+            return found
+        logger.warning(f"CHROMEDRIVER_PATH 指向的 ChromeDriver 不存在: {candidate}")
+    system_path = "/usr/bin/chromedriver"
+    if os.path.exists(system_path):
+        return system_path
+    return None
+
 
 def init_selenium(account_id: str, proxy: str = None):
     modules = import_selenium_modules()
@@ -240,38 +270,63 @@ def init_selenium(account_id: str, proxy: str = None):
         ops.add_argument(f"--proxy-server=http://{proxy}")
         logger.info(f"浏览器已配置代理: {proxy}")
     
-    user_agent = get_random_user_agent(account_id)
-    ops.add_argument(f"--user-agent={user_agent}")
-    logger.info(f"使用 User-Agent: {user_agent[:50]}...")
-    
     if debug:
         ops.add_experimental_option("detach", True)
     
-    # 关闭 Chrome 内置的自动化标记（navigator.webdriver 原生返回 false）
+    # 关闭 ChromeDriver 默认追加的 --enable-automation 开关，并关闭 Blink 的自动化标记，
+    # 使 navigator.webdriver 原生返回 false（不再用 JS 覆盖，覆盖会留下可被检测的 own property）
     ops.add_argument("--disable-blink-features=AutomationControlled")
+    ops.add_experimental_option("excludeSwitches", ["enable-automation"])
+    ops.add_experimental_option("useAutomationExtension", False)
 
     ops.add_argument("--window-size=1920,1080")
     # 默认 normal 策略要等全部资源加载完，境外网络下慢资源挂起会让 driver.get 长时间阻塞
     ops.page_load_strategy = "eager"
     
-    if linux:
+    # 新版 Cap 人机验证通过 screen 尺寸、(pointer: fine)、outerWidth 等环境信号区分无头浏览器：
+    # Linux/容器/CI 下用 Xvfb 虚拟显示跑有头 Chrome，找不到 Xvfb 才回退无头模式；
+    # Windows/macOS 本地有桌面，直接有头运行。HEADLESS=true 可强制无头（不推荐）。
+    force_headless = os.getenv("HEADLESS", "").strip().lower() in ("1", "true", "yes", "on")
+    if force_headless:
+        logger.warning("HEADLESS=true：强制无头模式，Cap 人机验证可能将环境判定为自动化")
+    elif IS_LINUX and not ensure_virtual_display():
+        logger.warning("未找到 Xvfb/显示服务，回退无头模式；Cap 人机验证可能被判定为自动化环境")
+        logger.warning("Debian/Ubuntu 可执行: sudo apt-get install -y xvfb")
+        force_headless = True
+
+    if force_headless:
         ops.add_argument("--headless")
         ops.add_argument("--disable-gpu")
-        chromedriver_path = "/usr/bin/chromedriver"
-        
-        if os.path.exists(chromedriver_path):
-            logger.info(f"使用 Docker 镜像的 ChromeDriver: {chromedriver_path}")
+    else:
+        logger.info("使用有头 Chrome")
+        # CI/容器通常没有 GPU：显式使用 SwiftShader 软件渲染，避免 WebGL 初始化失败
+        if IS_LINUX and not os.path.exists("/dev/dri"):
+            logger.info("未检测到 GPU（/dev/dri），使用 SwiftShader 软件渲染")
+            ops.add_argument("--disable-gpu")
+            ops.add_argument("--use-angle=swiftshader")
+
+    if IS_LINUX:
+        chromedriver_path = get_chromedriver_path()
+        if chromedriver_path:
+            logger.info(f"使用 ChromeDriver: {chromedriver_path}")
             service = Service(chromedriver_path)
         else:
             logger.info("使用 Selenium Manager 自动管理 ChromeDriver")
             service = Service()
-        
     else:
         service = Service()
 
     driver = webdriver.Chrome(service=service, options=ops)
     # 超过该时长未完成加载则抛出可捕获的 TimeoutException，而不是等到客户端 120s 读超时崩溃
     driver.set_page_load_timeout(60)
+    # 删除 ChromeDriver 注入的 cdc_* 等自动化全局变量（对所有新建文档/iframe 生效）
+    try:
+        driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": CHROME_AUTOMATION_ARTIFACTS_JS},
+        )
+    except Exception as e:
+        logger.warning(f"注入自动化痕迹清理脚本失败: {e}")
     return driver
 
 def dismiss_modal_confirm(driver, timeout):
@@ -406,13 +461,13 @@ return {
 
 CAP_ERROR_HINTS = {
     'instr_timeout': '浏览器环境校验超时（通常是反检测脚本篡改了 iframe/contentWindow 导致）',
-    'instr_blocked': '浏览器环境被判定为自动化程序',
+    'instr_blocked': '浏览器环境被判定为自动化程序（无头浏览器/自动化痕迹，见 README 人机验证章节）',
     'instr_natives_tampered': '浏览器原生函数被篡改（反检测脚本导致）',
     'instr_csp_blocked': '页面安全策略拦截了验证组件',
     'instr_script_failed': '验证脚本执行失败',
     'network_error': '验证服务网络异常',
     'solve_failed': '验证挑战计算失败',
-    'invalid_solution': '验证结果无效',
+    'invalid_solution': '验证结果无效（服务器判定环境风险或不认可验证数据）',
     'redeem_failed': '验证结果提交失败',
     'challenge_parse_error': '验证挑战解析失败',
     'aborted': '验证被中断',
@@ -480,13 +535,78 @@ def describe_cap_error(code, message=None):
     return f"人机验证失败：{hint}（{code or 'unknown'}）"
 
 
+CAP_TRIGGER_JS = r"""
+const widget = document.querySelector('cap-widget');
+if (!widget) return null;
+const root = widget.shadowRoot;
+if (!root) return null;
+const trigger = root.querySelector('.captcha-trigger');
+if (!trigger || trigger.hasAttribute('disabled')) return null;
+return trigger;
+"""
+
+
+CAP_SOLVE_JS = r"""
+const widget = document.querySelector('cap-widget');
+if (!widget) return 'no-widget';
+if (typeof widget.solve === 'function') {
+    try {
+        const p = widget.solve();
+        if (p && typeof p.catch === 'function') p.catch(function () {});
+        return 'solve-called';
+    } catch (e) {
+        return 'solve-error';
+    }
+}
+return 'no-solve';
+"""
+
+
+def trigger_cap_captcha(driver):
+    """触发 Cap 验证。
+
+    优先直接调用组件公开的 solve() 方法：它和点击触发按钮走同一条内部流程，
+    但不会产生点击事件。服务端会做交互行为校验，"呆板"的合成点击（无移动轨迹）
+    会被判定为自动化交互（Blocked by interaction checks），无交互则不受该规则影响。
+    solve() 不可用时才退回原生点击 / JS 点击。
+    """
+    try:
+        result = driver.execute_script(CAP_SOLVE_JS)
+        if result == 'solve-called':
+            return result
+    except Exception:
+        pass
+
+    try:
+        trigger = driver.execute_script(CAP_TRIGGER_JS)
+    except Exception:
+        trigger = None
+    if trigger is not None:
+        try:
+            try:
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", trigger)
+            except Exception:
+                pass
+            time.sleep(0.2)
+            trigger.click()
+            return 'clicked-native'
+        except Exception:
+            pass
+    try:
+        return driver.execute_script(CAP_CLICK_JS)
+    except Exception:
+        return None
+
+
 def solve_cap_captcha(driver, timeout=60, logger_adapter=None):
     """点击并等待 Cap 人机验证完成，返回 (是否通过, 结果描述)"""
     log = logger_adapter or logger
     started = time.time()
     install_cap_probe(driver, reset=True)
 
-    deadline = started + min(max(int(timeout or 0), 30), 120)
+    # Cap 需要先跑完 instrumentation（约 2-3 秒）再计算 hashwx 挑战，
+    # 2 核 CI 上整体可能接近 30 秒，给足余量
+    deadline = started + min(max(int(timeout or 0), 45), 150)
     clicked_at = None
     click_logged = False
     no_widget_logged = False
@@ -510,12 +630,8 @@ def solve_cap_captcha(driver, timeout=60, logger_adapter=None):
             if state.get('widget'):
                 current_state = state.get('state') or ''
                 if current_state in ('', 'idle') and (clicked_at is None or time.time() - clicked_at > 8):
-                    result = None
-                    try:
-                        result = driver.execute_script(CAP_CLICK_JS)
-                    except Exception:
-                        result = None
-                    if result in ('clicked', 'solve-called'):
+                    result = trigger_cap_captcha(driver)
+                    if result in ('clicked', 'solve-called', 'clicked-native', 'no-solve'):
                         clicked_at = time.time()
                         if not click_logged:
                             log.info("已触发人机验证，等待验证结果...")
@@ -897,12 +1013,12 @@ def run_checkin(account_user=None, account_pwd=None):
         logger_adapter.info("初始化 Selenium（账号专属配置）")
         driver = init_selenium(current_user)
         
-        # 注意：不要注入 stealth.min.js。它会把 iframe.contentWindow 换成 Proxy 并设为不可配置，
-        # 而雨云新版 Cap 人机验证靠 iframe.contentWindow 校验验证结果消息的来源，
-        # 一旦被替换，消息全部被丢弃，表现为 instr_timeout / “等待签到结果超时”。
-        fingerprint_js = generate_fingerprint_script(current_user)
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": fingerprint_js})
-        logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
+        # 注意：不要注入 stealth.min.js，也不要覆盖 navigator.* 属性。
+        # 新版 Cap 人机验证会检查：
+        #   - window/document/navigator 上的 cdc_* 等自动化变量（init_selenium 已自动清理）
+        #   - navigator 上的 own property（覆盖 webdriver/hardwareConcurrency 等会被直接判定为自动化）
+        #   - iframe.contentWindow 是否被 Proxy 替换（替换后验证消息会被丢弃，表现为 instr_timeout）
+        # 因此这里不再注入任何指纹/反检测脚本。
         
         wait = WebDriverWait(driver, timeout)
         
@@ -1209,7 +1325,6 @@ if __name__ == "__main__":
     timeout = int(os.getenv("TIMEOUT", "15000")) // 1000
     max_delay = int(os.getenv("MAX_DELAY", "5"))
     debug = os.getenv("DEBUG", "false").lower() == "true"
-    linux = os.getenv("LINUX_MODE", "true").lower() == "true" or os.path.exists("/.dockerenv")
     
     user = os.getenv("RAINYUN_USER", "username").split("|")[0]
     pwd = os.getenv("RAINYUN_PASS", "password").split("|")[0]
@@ -1217,7 +1332,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
     logger = logging.getLogger(__name__)
 
-    ver = "2.8 (新版积分中心 + Cap 人机验证修复)"
+    ver = "2.9 (有头 Chrome + Xvfb，通过新版 Cap 人机验证)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")

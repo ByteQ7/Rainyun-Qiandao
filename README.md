@@ -32,9 +32,10 @@ Rainyun-Qiandao-V2 是一个基于 Selenium 和 ICR（Image Captcha Recognition�
 - ✅ 批量重试机制，等待所有账户完成后统一重试失败账户
 - ✅ 账户处理间隔 5-15 秒随机延时
 
-### 浏览器指纹
-- ✅ 随机浏览器指纹（User-Agent、分辨率、语言、时区）
-- ✅ 每个账户使用独立的随机指纹
+### 运行环境
+- ✅ Linux/CI 下自动启动 Xvfb 虚拟显示，以有头 Chrome 运行（Cap 人机验证需要真实浏览器环境）
+- ✅ 自动清理 ChromeDriver 注入的 `cdc_*` 自动化变量
+- ✅ 不再覆盖 `navigator.*` / Canvas / WebGL 等浏览器原生属性，避免被判定为“篡改环境”
 
 ### Cookie 缓存
 - ✅ Cookie 缓存功能，支持免密登录
@@ -65,6 +66,7 @@ Rainyun-Qiandao-V2 是一个基于 Selenium 和 ICR（Image Captcha Recognition�
 
 - Python 3.9 或更高版本
 - Google Chrome 浏览器
+- Linux/容器/CI：`xvfb`（脚本会自动启动 Xvfb 并以有头 Chrome 运行；未安装时回退无头模式，Cap 人机验证大概率不通过）
 
 ### 2. 克隆项目
 
@@ -134,7 +136,6 @@ python rainyun.py
 RAINYUN_USER=your_username
 RAINYUN_PASS=your_password
 DEBUG=false
-HEADLESS=false
 MAX_WORKERS=2
 MAX_RETRIES=1
 ```
@@ -149,7 +150,6 @@ RAINYUN_PASS=pass1
 pass2
 pass3
 DEBUG=false
-HEADLESS=false
 MAX_WORKERS=2
 MAX_RETRIES=1
 ```
@@ -196,11 +196,10 @@ MAX_RETRIES=1
 |--------|------|--------|------|
 | RAINYUN_USER | 雨云用户名（支持多行，每行一个用户名） | - | ✅ |
 | RAINYUN_PASS | 雨云密码（支持多行，每行一个密码，需与用户名数量匹配） | - | ✅ |
-| HEADLESS | 是否以无头模式运行（true/false） | false | ❌ |
+| HEADLESS | 强制无头模式（true/false）。默认自动：Linux 下启动 Xvfb 有头运行，**无头会被 Cap 判定为自动化，不建议开启** | false | ❌ |
 | DEBUG | 是否启用调试模式（true/false） | false | ❌ |
 | MAX_WORKERS | 最大并发线程数 | 2 | ❌ |
 | MAX_RETRIES | 最大重试次数 | 1 | ❌ |
-| GITHUB_ACTIONS | 在 GitHub Actions 环境中自动设置为 true，用于强制无头模式 | false | ❌ |
 | NOTIFY_ONLY_FAILURE | 仅在有失败账号时推送通知（true/false） | false | ❌ |
 
 ### 关键设置
@@ -284,16 +283,36 @@ pip install -r requirements.txt
 
 - 确保 Chrome 和 ChromeDriver 版本匹配
 - 检查 GitHub Actions 日志中的错误信息
-- 项目已优化 Chrome 选项配置，支持 headless 模式
+- 项目会自动启动 Xvfb 并以有头 Chrome 运行（需安装 `xvfb`）；无显示服务时回退 headless 模式
+- 无头环境会被新版 Cap 人机验证判定为自动化，建议安装 Xvfb 而不是依赖 headless
 
-### 6. 签到提示“等待签到结果超时”或人机验证失败
+### 6. 签到提示“等待签到结果超时”或人机验证失败（instr_blocked / automated_browser_detected）
 
-新版积分中心使用 Cap 人机验证，验证脚本会检测浏览器环境：
+新版积分中心的 Cap 人机验证会采集浏览器环境并做两层校验：
 
-- 不要注入 `stealth.min.js` 等反检测脚本：它们会劫持 `iframe.contentWindow`，
-  使验证 iframe 的回传消息被丢弃，表现为 `instr_timeout`
-- 日志会直接给出原因，例如“浏览器环境被判定为自动化程序（instr_blocked）”
-- 若持续失败，可尝试升级 Chrome 到较新版本
+1. **浏览器内脚本校验**：扫描 `window`/`document`/`navigator` 上的自动化痕迹
+   （ChromeDriver 注入的 `cdc_*` 变量、`navigator.webdriver` 等 own property），
+   以及验证 iframe 的 `contentWindow` 是否被篡改；
+2. **服务端环境画像**：根据 `screen` 尺寸、`(pointer: fine)`、`outerWidth/innerHeight`
+   等信号判断是否为无头浏览器，无头环境会返回
+   `Blocked by instrumentation` / `automated_browser_detected`。
+
+v2.9 已内置对应处理：
+
+- Linux/容器/CI：安装 `xvfb` 后脚本会自动启动 Xvfb 并以**有头 Chrome** 运行；
+  没有 Xvfb 时会回退无头模式，Cap 大概率不通过
+- 不再注入 `stealth.min.js`，也不再覆盖 `navigator.*` / Canvas / WebGL：
+  这些“反检测”手段本身就是新版 Cap 的检测目标（own property、原生函数篡改、UA 与平台不一致）
+- 自动删除 ChromeDriver 注入的 `cdc_*` 自动化变量
+- 通过 Cap 组件的 `solve()` 触发验证，而不是模拟点击：服务端会校验交互行为，
+  没有鼠标移动轨迹的合成点击会返回 `Blocked by interaction checks`
+- 若仍提示 `instr_blocked`，确认 `xvfb` 已安装（`Xvfb -version`），并升级 Chrome 到较新版本
+
+Linux 安装 Xvfb：
+
+```bash
+sudo apt-get install -y xvfb
+```
 
 ### 7. 多账户并发时出现端口冲突
 
@@ -308,6 +327,19 @@ pip install -r requirements.txt
 - Cookie 缓存
 
 ## 版本历史
+
+### v2.9 (2026-12-12)
+
+- 🐛 修复新版 Cap 人机验证 `instr_blocked`：ChromeDriver 注入的 `cdc_*` 变量和
+  指纹脚本覆盖的 `navigator.*` own property 会被验证脚本直接判定为自动化环境
+- 🐛 移除随机浏览器指纹注入（UA/WebGL/Canvas/`navigator` 覆盖）：这些“反检测”手段
+  本身正是新版 Cap 的检测目标，还会造成 UA/UA-CH、平台信息不一致
+- ✨ Linux/CI 默认启动 Xvfb 并以有头 Chrome 运行：无头浏览器的 screen 尺寸、
+  `(pointer: fine)` 缺失等特征会被服务端判定为自动化，返回 `automated_browser_detected`
+- ✨ 新增 `excludeSwitches: ["enable-automation"]`，不再用 JS 覆盖 `navigator.webdriver`
+- ✨ 人机验证改为调用 Cap 组件 `solve()` 触发，避免合成点击被服务端交互行为校验拦截
+  （`Blocked by interaction checks`）
+- ✨ 人机验证失败提示补充服务端 `Blocked by instrumentation` 的判断依据
 
 ### v2.8 (2026-12-06)
 
